@@ -1,249 +1,408 @@
 """
 planner.py — Student Motion Planner Implementation
 ====================================================
-Strategy: Bidirectional RRT-Connect + Greedy Shortcut + Greedy Connect
+Algorithm: Hybrid Independent + Composite C-Space BiRRT-Connect
+
+Strategy (applied uniformly regardless of robot count):
+  1. Plan each robot independently using BiRRT-Connect (fast, 6-DOF each)
+  2. Shortcut + resample each path independently
+  3. Validate ALL paths together using check_collision_all at every
+     synchronized timestep (catches inter-robot collisions)
+  4. If composite validation passes -> done (fast path)
+  5. If conflicts exist -> re-plan ALL robots together in composite
+     C-space (6N DOF) using BiRRT-Connect with check_collision_all
+
+Works uniformly for any number of robots — no env-specific logic.
 """
 
+import math
+import sys
 import numpy as np
 from motion_planning_env import UR5_JOINT_LOWER, UR5_JOINT_UPPER
 
 # ============================================================================
 # VPL EVALUATION CONTROL
 # ============================================================================
-TEST_ENVS = [1]   # Only Env 1 for this submission
-
-DEBUG = False     # True for local debug prints; MUST be False for VPL
-
+TEST_ENVS = [1, 2, 3, 4]
 
 # ============================================================================
 # Constants
 # ============================================================================
-JOINT_LOWER  = np.array(UR5_JOINT_LOWER)
-JOINT_UPPER  = np.array(UR5_JOINT_UPPER)
-JOINT_RANGE  = JOINT_UPPER - JOINT_LOWER
-
-STEP_SIZE    = 0.20   # RRT extend step (rad) — larger = faster tree growth
-INTERP_RES   = 0.05   # collision-check resolution (rad)
-GOAL_BIAS    = 0.20   # probability of sampling the goal directly
-
-
-# ============================================================================
-# Core helpers
-# ============================================================================
-
-def _rand_config():
-    return JOINT_LOWER + np.random.random(6) * JOINT_RANGE
+DEBUG = False     # Set True for local debugging, False for VPL
+STEP_SIZE = 0.35
+INTERP_RES = 0.05
+GOAL_BIAS = 0.30
+MAX_ITER_SINGLE = 6000
+MAX_ITER_COMPOSITE = 20000
+INDEPENDENT_RETRIES = 5
+JOINT_LOWER_6 = np.array(UR5_JOINT_LOWER, dtype=float)
+JOINT_UPPER_6 = np.array(UR5_JOINT_UPPER, dtype=float)
 
 
-def _nearest_idx(nodes, q):
-    dists = np.linalg.norm(np.array(nodes) - q, axis=1)
-    return int(np.argmin(dists))
+def _dbg(*args):
+    if DEBUG:
+        print("[PLANNER]", *args, file=sys.stderr)
 
-
-def _steer(q_near, q_target, step):
-    d = q_target - q_near
-    dist = np.linalg.norm(d)
-    if dist < 1e-9:
-        return q_near.copy(), dist
-    if dist <= step:
-        return q_target.copy(), dist
-    return q_near + (d / dist) * step, step
-
-
-def _is_free(env, robot_idx, q_from, q_to):
-    """
-    True if the straight segment q_from -> q_to is entirely collision-free.
-    Checks at INTERP_RES resolution.
-    """
-    d = q_to - q_from
-    dist = np.linalg.norm(d)
-    n = max(2, int(np.ceil(dist / INTERP_RES)))
-    for t in np.linspace(0.0, 1.0, n):
-        if env.check_collision_single_robot(robot_idx, (q_from + t * d).tolist()):
-            return False
-    return True
-
-
-def _path_from_trees(nodes_a, parents_a, idx_a, nodes_b, parents_b, idx_b, start):
-    """Reconstruct start->goal path from two bidirectional trees."""
-    seg_a = []
-    i = idx_a
-    while i != -1:
-        seg_a.append(nodes_a[i])
-        i = parents_a[i]
-    seg_a.reverse()
-
-    seg_b = []
-    i = idx_b
-    while i != -1:
-        seg_b.append(nodes_b[i])
-        i = parents_b[i]
-
-    path = seg_a + seg_b[1:]  # skip duplicate junction node
-
-    # If trees were swapped, seg_a root = goal; reverse to get start->goal
-    if np.linalg.norm(path[0] - start) > 1e-4:
-        path.reverse()
-    return path
-
-
-# ============================================================================
-# Greedy shortcut smoother
-# ============================================================================
-
-def _greedy_shortcut(env, robot_idx, path):
-    """
-    Single forward sweep: from each node, jump to the farthest reachable
-    node via a collision-free straight line.  O(n^2) but very effective.
-    Uses binary search to find the farthest reachable node quickly.
-    """
-    path = list(path)
-    i = 0
-    while i < len(path) - 1:
-        lo, hi = i + 1, len(path) - 1
-        best = i + 1
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            if _is_free(env, robot_idx, path[i], path[mid]):
-                best = mid
-                lo = mid + 1
-            else:
-                hi = mid - 1
-        path = path[:i + 1] + path[best:]
-        i += 1
-    return path
-
-
-def _random_shortcut(env, robot_idx, path, attempts=200):
-    """Random pair shortcutting for further refinement."""
-    path = list(path)
-    for _ in range(attempts):
-        n = len(path)
-        if n <= 2:
-            break
-        i = np.random.randint(0, n - 1)
-        j = np.random.randint(i + 2, n + 1)
-        if j >= n:
-            continue
-        if _is_free(env, robot_idx, path[i], path[j]):
-            path = path[:i + 1] + path[j:]
-    return path
-
-
-def _resample(path, res=INTERP_RES):
-    """
-    Resample the path so consecutive waypoints are at most `res` apart.
-    Required by evaluator (max step 0.05 rad per joint).
-    """
-    out = [path[0].copy()]
-    for k in range(1, len(path)):
-        q0, q1 = path[k - 1], path[k]
-        d = q1 - q0
-        dist = np.linalg.norm(d)
-        n = max(2, int(np.ceil(dist / res)))
-        for t in np.linspace(0.0, 1.0, n)[1:]:
-            out.append(q0 + t * d)
-    return out
-
-
-# ============================================================================
-# Bidirectional RRT-Connect
-# ============================================================================
-
-def _rrt_connect(env, robot_idx, start, goal, max_iter=6000):
-    """
-    Bidirectional RRT-Connect.
-    Returns a raw list of np.arrays (start -> goal), or None on failure.
-    """
-    nodes_a,  parents_a  = [start.copy()], [-1]
-    nodes_b,  parents_b  = [goal.copy()],  [-1]
-
-    def extend(nodes, parents, q_target):
-        ni = _nearest_idx(nodes, q_target)
-        q_new, _ = _steer(nodes[ni], q_target, STEP_SIZE)
-        if not _is_free(env, robot_idx, nodes[ni], q_new):
-            return 'trapped', None
-        nodes.append(q_new)
-        parents.append(ni)
-        idx = len(nodes) - 1
-        if np.linalg.norm(q_new - q_target) < 1e-6:
-            return 'reached', idx
-        return 'advanced', idx
-
-    def connect(nodes, parents, q_target):
-        status, idx = 'advanced', None
-        while status == 'advanced':
-            status, idx = extend(nodes, parents, q_target)
-        return status, idx
-
-    for _ in range(max_iter):
-        q_rand = goal.copy() if np.random.random() < GOAL_BIAS else _rand_config()
-
-        status_a, idx_a = extend(nodes_a, parents_a, q_rand)
-        if status_a == 'trapped':
-            nodes_a, nodes_b = nodes_b, nodes_a
-            parents_a, parents_b = parents_b, parents_a
-            continue
-
-        status_b, idx_b = connect(nodes_b, parents_b, nodes_a[idx_a])
-
-        if status_b == 'reached':
-            path = _path_from_trees(nodes_a, parents_a, idx_a,
-                                    nodes_b, parents_b, idx_b, start)
-            if DEBUG:
-                print(f"  [RRT] Robot {robot_idx}: raw {len(path)} nodes, "
-                      f"tree sizes A={len(nodes_a)} B={len(nodes_b)}")
-            return path
-
-        nodes_a, nodes_b = nodes_b, nodes_a
-        parents_a, parents_b = parents_b, parents_a
-
-    return None
-
-
-# ============================================================================
-# StudentPlanner
-# ============================================================================
 
 class StudentPlanner:
     def __init__(self):
-        pass
+        self._force_composite = False   # set by stress_test.py
 
     def plan(self, env, start_configs, goal_configs):
-        paths = []
-        for r in range(env.num_robots):
-            start = np.array(start_configs[r])
-            goal  = np.array(goal_configs[r])
+        nr = env.num_robots
+        starts = [np.array(s, dtype=float) for s in start_configs]
+        goals = [np.array(g, dtype=float) for g in goal_configs]
 
-            raw = _rrt_connect(env, r, start, goal)
-            if raw is None:
-                return None
+        _dbg(f"Planning for {nr} robot(s)")
 
-            # 1. Greedy sweep -- cuts most redundant nodes in one pass
-            short = _greedy_shortcut(env, r, raw)
+        # ============================================================
+        # FAST PATH: Independent planning + composite validation
+        # (skipped if force_composite is set for testing)
+        # ============================================================
+        if nr == 1 or not getattr(self, '_force_composite', False):
+            for attempt in range(INDEPENDENT_RETRIES + 1):
+                indep_paths = []
+                all_ok = True
+                for r in range(nr):
+                    path = self._birrt_single(env, r, starts[r], goals[r])
+                    if path is None:
+                        _dbg(f"  Attempt {attempt}: Robot {r} BiRRT FAILED")
+                        all_ok = False
+                        break
+                    path = self._greedy_shortcut_single(env, r, path)
+                    indep_paths.append(path)
+                    _dbg(f"  Attempt {attempt}: Robot {r} path found, "
+                         f"{len(path)} nodes after shortcut")
 
-            # 2. Random shortcut -- mops up remaining zigzags
-            short = _random_shortcut(env, r, short, attempts=200)
+                if not all_ok:
+                    continue
 
-            # 3. One more greedy pass after random shortcut
-            short = _greedy_shortcut(env, r, short)
+                resampled = [self._resample_single(p) for p in indep_paths]
 
-            # 4. Resample to satisfy the 0.05-rad step constraint
-            final = _resample(short, res=INTERP_RES)
+                if nr == 1:
+                    _dbg(f"  Single robot, returning directly")
+                    return resampled
 
-            if DEBUG:
-                raw_len   = sum(np.linalg.norm(raw[k] - raw[k-1])
-                                for k in range(1, len(raw)))
-                final_len = sum(np.linalg.norm(final[k] - final[k-1])
-                                for k in range(1, len(final)))
-                print(f"  [Plan] Robot {r}: "
-                      f"raw={len(raw)}wp/{raw_len:.2f}rad -> "
-                      f"smooth={len(short)}wp -> "
-                      f"resampled={len(final)}wp/{final_len:.2f}rad")
+                # Composite validation
+                has_collision = self._composite_has_collision(env, resampled)
+                _dbg(f"  Attempt {attempt}: Composite validation = "
+                     f"{'FAIL' if has_collision else 'PASS'}")
 
-            paths.append([wp.tolist() for wp in final])
+                if not has_collision:
+                    _dbg(f"  Independent fast path succeeded on attempt {attempt}")
+                    return resampled
 
-        return paths
+            _dbg(f"  All {INDEPENDENT_RETRIES+1} independent attempts failed, "
+                 f"falling back to composite")
+
+        # ============================================================
+        # FALLBACK: Composite C-space planning
+        # ============================================================
+        _dbg(f"  Entering composite C-space planning ({nr*6} DOF)")
+        dim = nr * 6
+        q_start = np.concatenate(starts)
+        q_goal = np.concatenate(goals)
+        j_lo = np.tile(JOINT_LOWER_6, nr)
+        j_hi = np.tile(JOINT_UPPER_6, nr)
+
+        composite_path = self._birrt_composite(
+            env, nr, dim, q_start, q_goal, j_lo, j_hi)
+
+        if composite_path is None:
+            _dbg(f"  Composite BiRRT FAILED with {MAX_ITER_COMPOSITE} iters, "
+                 f"retrying with 2x iters")
+            # Desperation retry with double iterations and smaller step
+            composite_path = self._birrt_composite(
+                env, nr, dim, q_start, q_goal, j_lo, j_hi,
+                max_iter=MAX_ITER_COMPOSITE * 2,
+                step=STEP_SIZE * math.sqrt(nr) * 0.5,
+                goal_bias=0.20)
+
+        if composite_path is None:
+            _dbg(f"  Composite BiRRT FAILED completely")
+            return None
+
+        _dbg(f"  Composite path found, {len(composite_path)} nodes")
+        composite_path = self._greedy_shortcut_composite(env, nr, composite_path)
+        _dbg(f"  After shortcut: {len(composite_path)} nodes")
+        composite_path = self._resample_composite(composite_path)
+        _dbg(f"  After resample: {len(composite_path)} waypoints")
+
+        return self._split_paths(composite_path, nr)
+
+    # ==================================================================
+    # Single-robot BiRRT-Connect (6 DOF, obstacle + self only)
+    # ==================================================================
+    def _birrt_single(self, env, ri, start, goal):
+        start = np.asarray(start, dtype=float)
+        goal = np.asarray(goal, dtype=float)
+
+        if self._edge_ok_single(env, ri, start, goal):
+            _dbg(f"    Robot {ri}: direct connect succeeded")
+            return [start, goal]
+
+        cap = MAX_ITER_SINGLE + 2
+        ta = np.empty((cap, 6)); tb = np.empty((cap, 6))
+        pa = [-1] * cap; ppb = [-1] * cap
+        ta[0] = start; tb[0] = goal
+        sa, sb = 1, 1
+        swapped = False
+
+        for it in range(MAX_ITER_SINGLE):
+            if np.random.random() < GOAL_BIAS:
+                qr = tb[np.random.randint(sb)].copy()
+            else:
+                qr = np.random.uniform(JOINT_LOWER_6, JOINT_UPPER_6)
+
+            dists = np.linalg.norm(ta[:sa] - qr, axis=1)
+            ni = int(np.argmin(dists))
+            qnew = self._steer(ta[ni], qr, STEP_SIZE)
+            if qnew is None or not self._edge_ok_single(env, ri, ta[ni], qnew):
+                ta, tb = tb, ta; pa, ppb = ppb, pa
+                sa, sb = sb, sa; swapped = not swapped
+                continue
+
+            ta[sa] = qnew; pa[sa] = ni; idx_a = sa; sa += 1
+
+            # Greedy connect tree B
+            dists_b = np.linalg.norm(tb[:sb] - qnew, axis=1)
+            nj = int(np.argmin(dists_b))
+            cur = tb[nj].copy(); last_b = nj
+
+            while True:
+                qs = self._steer(cur, qnew, STEP_SIZE)
+                if qs is None or not self._edge_ok_single(env, ri, cur, qs):
+                    break
+                tb[sb] = qs; ppb[sb] = last_b; last_b = sb; sb += 1
+                cur = qs.copy()
+                if np.linalg.norm(qs - qnew) < 1e-3:
+                    path_a = self._trace(ta, pa, idx_a)
+                    path_b = self._trace(tb, ppb, sb - 1)
+                    if not swapped:
+                        path_b.reverse()
+                        full = path_a + path_b[1:]
+                    else:
+                        path_a.reverse()
+                        full = path_b + path_a[1:]
+                    _dbg(f"    Robot {ri}: BiRRT connected at iter {it}, "
+                         f"{len(full)} raw nodes")
+                    return full
+
+            ta, tb = tb, ta; pa, ppb = ppb, pa
+            sa, sb = sb, sa; swapped = not swapped
+
+        return None
+
+    # ==================================================================
+    # Composite C-Space BiRRT-Connect (6N DOF)
+    # ==================================================================
+    def _birrt_composite(self, env, nr, dim, start, goal, j_lo, j_hi,
+                          max_iter=None, step=None, goal_bias=None):
+        if max_iter is None:
+            max_iter = MAX_ITER_COMPOSITE
+        if step is None:
+            step = STEP_SIZE * math.sqrt(nr)
+        if goal_bias is None:
+            goal_bias = GOAL_BIAS
+
+        if self._edge_ok_composite(env, nr, start, goal):
+            _dbg(f"    Composite: direct connect succeeded")
+            return [start, goal]
+
+        cap = max_iter + 2
+        ta = np.empty((cap, dim), dtype=float)
+        tb = np.empty((cap, dim), dtype=float)
+        pa = [-1] * cap; ppb = [-1] * cap
+        ta[0] = start; tb[0] = goal
+        sa, sb = 1, 1
+        swapped = False
+
+        for it in range(max_iter):
+            if np.random.random() < goal_bias:
+                qr = tb[np.random.randint(sb)].copy()
+            else:
+                qr = np.random.uniform(j_lo, j_hi)
+
+            dists = np.linalg.norm(ta[:sa] - qr, axis=1)
+            ni = int(np.argmin(dists))
+            qnew = self._steer(ta[ni], qr, step)
+            if qnew is None or not self._edge_ok_composite(env, nr, ta[ni], qnew):
+                ta, tb = tb, ta; pa, ppb = ppb, pa
+                sa, sb = sb, sa; swapped = not swapped
+                continue
+
+            ta[sa] = qnew; pa[sa] = ni; idx_a = sa; sa += 1
+
+            # Greedy connect tree B
+            dists_b = np.linalg.norm(tb[:sb] - qnew, axis=1)
+            nj = int(np.argmin(dists_b))
+            cur = tb[nj].copy(); last_b = nj
+
+            while True:
+                qs = self._steer(cur, qnew, step)
+                if qs is None or not self._edge_ok_composite(env, nr, cur, qs):
+                    break
+                tb[sb] = qs; ppb[sb] = last_b; last_b = sb; sb += 1
+                cur = qs.copy()
+                if np.linalg.norm(qs - qnew) < 1e-3:
+                    path_a = self._trace(ta, pa, idx_a)
+                    path_b = self._trace(tb, ppb, sb - 1)
+                    if not swapped:
+                        path_b.reverse()
+                        full = path_a + path_b[1:]
+                    else:
+                        path_a.reverse()
+                        full = path_b + path_a[1:]
+                    _dbg(f"    Composite: BiRRT connected at iter {it}, "
+                         f"{len(full)} raw nodes, trees={sa}+{sb}")
+                    return full
+
+            ta, tb = tb, ta; pa, ppb = ppb, pa
+            sa, sb = sb, sa; swapped = not swapped
+
+        _dbg(f"    Composite: FAILED after {max_iter} iters, trees={sa}+{sb}")
+        return None
+
+    # ==================================================================
+    # Edge collision checking
+    # ==================================================================
+    def _edge_ok_single(self, env, ri, q0, q1):
+        diff = q1 - q0
+        dist = np.linalg.norm(diff)
+        if dist < 1e-6:
+            return True
+        n = max(2, int(math.ceil(dist / INTERP_RES)))
+        for i in range(n + 1):
+            q = q0 + (i / n) * diff
+            if env.check_collision_single_robot(ri, q.tolist()):
+                return False
+        return True
+
+    def _edge_ok_composite(self, env, nr, q0, q1):
+        diff = q1 - q0
+        dist = np.linalg.norm(diff)
+        if dist < 1e-6:
+            return True
+        n = max(2, int(math.ceil(dist / INTERP_RES)))
+        for i in range(n + 1):
+            q = q0 + (i / n) * diff
+            configs = [q[r*6:(r+1)*6].tolist() for r in range(nr)]
+            if env.check_collision_all(configs):
+                return False
+        return True
+
+    # ==================================================================
+    # Composite collision validation
+    # ==================================================================
+    def _composite_has_collision(self, env, paths):
+        max_len = max(len(p) for p in paths)
+        for step in range(max_len):
+            composite = []
+            for p in paths:
+                idx = min(step, len(p) - 1)
+                composite.append(p[idx])
+            if env.check_collision_all(composite):
+                return True
+        return False
+
+    # ==================================================================
+    # Greedy shortcuts
+    # ==================================================================
+    def _greedy_shortcut_single(self, env, ri, path):
+        if len(path) <= 2:
+            return path
+        short = [path[0]]
+        i = 0
+        while i < len(path) - 1:
+            lo, hi = i + 1, len(path) - 1
+            best = i + 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if self._edge_ok_single(env, ri, path[i], path[mid]):
+                    best = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            short.append(path[best])
+            i = best
+        return short
+
+    def _greedy_shortcut_composite(self, env, nr, path):
+        if len(path) <= 2:
+            return path
+        short = [path[0]]
+        i = 0
+        while i < len(path) - 1:
+            lo, hi = i + 1, len(path) - 1
+            best = i + 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if self._edge_ok_composite(env, nr, path[i], path[mid]):
+                    best = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            short.append(path[best])
+            i = best
+        return short
+
+    # ==================================================================
+    # Helpers
+    # ==================================================================
+    def _steer(self, q_from, q_to, step):
+        diff = q_to - q_from
+        d = np.linalg.norm(diff)
+        if d < 1e-6:
+            return None
+        if d <= step:
+            return q_to.copy()
+        return q_from + diff * (step / d)
+
+    def _trace(self, nodes, parents, idx):
+        path = []
+        while idx != -1:
+            path.append(nodes[idx].copy())
+            idx = parents[idx]
+        path.reverse()
+        return path
+
+    def _resample_single(self, path):
+        if len(path) <= 1:
+            return [np.asarray(p).tolist() for p in path]
+        result = []
+        for i in range(len(path) - 1):
+            q0 = np.asarray(path[i])
+            q1 = np.asarray(path[i + 1])
+            diff = q1 - q0
+            dist = np.linalg.norm(diff)
+            n = max(1, int(math.ceil(dist / INTERP_RES)))
+            for j in range(n):
+                result.append((q0 + (j / n) * diff).tolist())
+        result.append(np.asarray(path[-1]).tolist())
+        return result
+
+    def _resample_composite(self, path):
+        if len(path) <= 1:
+            return path
+        result = []
+        for i in range(len(path) - 1):
+            q0 = np.asarray(path[i])
+            q1 = np.asarray(path[i + 1])
+            diff = q1 - q0
+            dist = np.linalg.norm(diff)
+            n = max(1, int(math.ceil(dist / INTERP_RES)))
+            for j in range(n):
+                result.append(q0 + (j / n) * diff)
+        result.append(np.asarray(path[-1]))
+        return result
+
+    def _split_paths(self, composite_path, nr):
+        per_robot = [[] for _ in range(nr)]
+        for q in composite_path:
+            arr = np.asarray(q)
+            for r in range(nr):
+                per_robot[r].append(arr[r*6:(r+1)*6].tolist())
+        return per_robot
 
 
 def get_planner():
