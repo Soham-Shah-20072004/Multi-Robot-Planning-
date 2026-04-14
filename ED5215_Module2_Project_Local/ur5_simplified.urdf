@@ -1,0 +1,209 @@
+<?xml version="1.0" ?>
+<!--
+  Simplified UR5 Robot URDF - Primitive Shape Approximation
+  =========================================================
+  Collision geometry uses primitive shapes (boxes, cylinders) for fast
+  GJK/EPA collision queries.  Dimensions based on real UR5 DH parameters.
+
+  KINEMATICS-ONLY: Inertial properties are minimal placeholders — dynamics
+  are disabled at runtime via changeDynamics(mass=0).  These tags exist
+  only to satisfy the URDF parser.
+-->
+<robot name="ur5_simplified">
+
+  <!-- ===== Materials ===== -->
+  <material name="grey"><color rgba="0.5 0.5 0.5 1.0"/></material>
+  <material name="blue"><color rgba="0.2 0.4 0.8 1.0"/></material>
+  <material name="dark_grey"><color rgba="0.3 0.3 0.3 1.0"/></material>
+
+  <!-- Dummy inertia macro — satisfies parser, ignored at runtime -->
+
+  <!-- ===== Base Link ===== -->
+  <link name="base_link">
+    <visual>
+      <geometry><cylinder length="0.05" radius="0.08"/></geometry>
+      <origin rpy="0 0 0" xyz="0 0 0.025"/>
+      <material name="dark_grey"/>
+    </visual>
+    <collision>
+      <geometry><cylinder length="0.05" radius="0.08"/></geometry>
+      <origin rpy="0 0 0" xyz="0 0 0.025"/>
+    </collision>
+    <inertial>
+      <mass value="0.01"/>
+      <origin rpy="0 0 0" xyz="0 0 0.025"/>
+      <inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.001"/>
+    </inertial>
+  </link>
+
+  <!-- ===== Shoulder Link (Link 1) ===== -->
+  <link name="shoulder_link">
+    <visual>
+      <geometry><cylinder length="0.12" radius="0.06"/></geometry>
+      <origin rpy="0 0 0" xyz="0 0 0.04"/>
+      <material name="blue"/>
+    </visual>
+    <collision>
+      <geometry><cylinder length="0.12" radius="0.06"/></geometry>
+      <origin rpy="0 0 0" xyz="0 0 0.04"/>
+    </collision>
+    <inertial>
+      <mass value="0.01"/>
+      <origin rpy="0 0 0" xyz="0 0 0.04"/>
+      <inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.001"/>
+    </inertial>
+  </link>
+
+  <joint name="shoulder_pan_joint" type="revolute">
+    <parent link="base_link"/>
+    <child link="shoulder_link"/>
+    <origin rpy="0 0 0" xyz="0 0 0.089159"/>
+    <axis xyz="0 0 1"/>
+    <limit effort="150.0" lower="-6.28318530" upper="6.28318530" velocity="3.15"/>
+  </joint>
+
+  <!-- ===== Upper Arm Link (Link 2) ===== -->
+  <link name="upper_arm_link">
+    <visual>
+      <geometry><box size="0.08 0.08 0.4253"/></geometry>
+      <origin rpy="0 0 0" xyz="0 0 0.21265"/>
+      <material name="grey"/>
+    </visual>
+    <collision>
+      <geometry><box size="0.08 0.08 0.4253"/></geometry>
+      <origin rpy="0 0 0" xyz="0 0 0.21265"/>
+    </collision>
+    <inertial>
+      <mass value="0.01"/>
+      <origin rpy="0 0 0" xyz="0 0 0.21265"/>
+      <inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.001"/>
+    </inertial>
+  </link>
+
+  <joint name="shoulder_lift_joint" type="revolute">
+    <parent link="shoulder_link"/>
+    <child link="upper_arm_link"/>
+    <origin rpy="0 1.5707963 0" xyz="0 0.13585 0"/>
+    <axis xyz="0 1 0"/>
+    <limit effort="150.0" lower="-6.28318530" upper="6.28318530" velocity="3.15"/>
+  </joint>
+
+  <!-- ===== Forearm Link (Link 3) ===== -->
+  <link name="forearm_link">
+    <visual>
+      <geometry><box size="0.07 0.07 0.39243"/></geometry>
+      <origin rpy="0 0 0" xyz="0 0 0.19621"/>
+      <material name="blue"/>
+    </visual>
+    <collision>
+      <geometry><box size="0.07 0.07 0.39243"/></geometry>
+      <origin rpy="0 0 0" xyz="0 0 0.19621"/>
+    </collision>
+    <inertial>
+      <mass value="0.01"/>
+      <origin rpy="0 0 0" xyz="0 0 0.19621"/>
+      <inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.001"/>
+    </inertial>
+  </link>
+
+  <joint name="elbow_joint" type="revolute">
+    <parent link="upper_arm_link"/>
+    <child link="forearm_link"/>
+    <origin rpy="0 0 0" xyz="0 -0.1197 0.42500"/>
+    <axis xyz="0 1 0"/>
+    <limit effort="150.0" lower="-6.28318530" upper="6.28318530" velocity="3.15"/>
+  </joint>
+
+  <!-- ===== Wrist 1 Link (Link 4) ===== -->
+  <link name="wrist_1_link">
+    <visual>
+      <geometry><cylinder length="0.08" radius="0.04"/></geometry>
+      <origin rpy="0 0 0" xyz="0 0 0.0"/>
+      <material name="grey"/>
+    </visual>
+    <collision>
+      <geometry><cylinder length="0.08" radius="0.04"/></geometry>
+      <origin rpy="0 0 0" xyz="0 0 0.0"/>
+    </collision>
+    <inertial>
+      <mass value="0.01"/>
+      <origin rpy="0 0 0" xyz="0 0 0.0"/>
+      <inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.001"/>
+    </inertial>
+  </link>
+
+  <joint name="wrist_1_joint" type="revolute">
+    <parent link="forearm_link"/>
+    <child link="wrist_1_link"/>
+    <origin rpy="0 1.5707963 0" xyz="0 0 0.39243"/>
+    <axis xyz="0 1 0"/>
+    <limit effort="28.0" lower="-6.28318530" upper="6.28318530" velocity="3.2"/>
+  </joint>
+
+  <!-- ===== Wrist 2 Link (Link 5) ===== -->
+  <link name="wrist_2_link">
+    <visual>
+      <geometry><cylinder length="0.08" radius="0.04"/></geometry>
+      <origin rpy="0 0 0" xyz="0 0 0.0"/>
+      <material name="dark_grey"/>
+    </visual>
+    <collision>
+      <geometry><cylinder length="0.08" radius="0.04"/></geometry>
+      <origin rpy="0 0 0" xyz="0 0 0.0"/>
+    </collision>
+    <inertial>
+      <mass value="0.01"/>
+      <origin rpy="0 0 0" xyz="0 0 0.0"/>
+      <inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.001"/>
+    </inertial>
+  </link>
+
+  <joint name="wrist_2_joint" type="revolute">
+    <parent link="wrist_1_link"/>
+    <child link="wrist_2_link"/>
+    <origin rpy="0 0 0" xyz="0 0.09475 0"/>
+    <axis xyz="0 0 1"/>
+    <limit effort="28.0" lower="-6.28318530" upper="6.28318530" velocity="3.2"/>
+  </joint>
+
+  <!-- ===== Wrist 3 Link (Link 6 / End Effector) ===== -->
+  <link name="wrist_3_link">
+    <visual>
+      <geometry><cylinder length="0.04" radius="0.035"/></geometry>
+      <origin rpy="0 0 0" xyz="0 0 0.0"/>
+      <material name="blue"/>
+    </visual>
+    <collision>
+      <geometry><cylinder length="0.04" radius="0.035"/></geometry>
+      <origin rpy="0 0 0" xyz="0 0 0.0"/>
+    </collision>
+    <inertial>
+      <mass value="0.01"/>
+      <origin rpy="0 0 0" xyz="0 0 0.0"/>
+      <inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.001"/>
+    </inertial>
+  </link>
+
+  <joint name="wrist_3_joint" type="revolute">
+    <parent link="wrist_2_link"/>
+    <child link="wrist_3_link"/>
+    <origin rpy="0 0 0" xyz="0 0.0825 0"/>
+    <axis xyz="0 1 0"/>
+    <limit effort="28.0" lower="-6.28318530" upper="6.28318530" velocity="3.2"/>
+  </joint>
+
+  <!-- ===== Tool Tip (Fixed, no collision geometry) ===== -->
+  <link name="tool_tip">
+    <inertial>
+      <mass value="0.01"/>
+      <origin rpy="0 0 0" xyz="0 0 0"/>
+      <inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.001"/>
+    </inertial>
+  </link>
+  <joint name="tool_tip_joint" type="fixed">
+    <parent link="wrist_3_link"/>
+    <child link="tool_tip"/>
+    <origin rpy="0 0 0" xyz="0 0.0823 0"/>
+  </joint>
+
+</robot>
